@@ -12,6 +12,7 @@
 #include "c11/threads.h"
 #include "util/simple_mtx.h"
 #include "util/u_math.h"
+#include "util/list.h"
 #include <string.h>
 #include <switch.h>
 #include <ouncevk/profile.h>
@@ -66,6 +67,12 @@ struct native_chain {
     */
    bool mailbox, thread_started, thread_stop;
    thrd_t thread;
+   /* In native_mailbox_list while the present thread runs: linked when it
+    * starts, unlinked by the stop that joins it. */
+   struct list_head mailbox_link;
+   /* native_mailbox_stop: send an unsent pending image before the thread
+    * ends, instead of dropping it. */
+   bool flush_on_stop;
    cnd_t cond;
    int32_t pending, last_submitted;
    uint8_t pending_producer[16];
@@ -435,7 +442,9 @@ native_present_thread(void *argument)
    for (;;) {
       while (!chain->thread_stop && chain->pending < 0)
          cnd_wait(&chain->cond, &chain->mutex);
-      if (chain->thread_stop)
+      /* A stop ends the thread. With flush_on_stop, an unsent pending image
+       * is sent first; the release wait below then ends at once. */
+      if (chain->thread_stop && !(chain->flush_on_stop && chain->pending >= 0))
          break;
       const uint32_t index = (uint32_t)chain->pending;
       const int32_t previous = chain->last_submitted;
@@ -466,24 +475,69 @@ native_present_thread(void *argument)
    return 0;
 }
 
-/* Stops the MAILBOX present thread and drops an unsent pending image. */
+/* The swapchains whose MAILBOX present thread runs. A program can exit with
+ * a swapchain still alive: an NRO under hbloader that keeps its layer for the
+ * next program does. libounce-nx's __libnx_exit leaves a running thread
+ * running, with its stack, and then closes the GPU and the window. The next
+ * program reuses the heap that holds the chain, its mutex and its condition
+ * variable, so a later wake of the thread (a signal at the same address in
+ * the next program) runs the old present loop on that memory.
+ * wsi_switch_native_exit stops every thread from the GPU exit hook. */
+static simple_mtx_t native_mailbox_mutex = SIMPLE_MTX_INITIALIZER;
+static struct list_head native_mailbox_list = {
+   &native_mailbox_list, &native_mailbox_list,
+};
+
+/* Stops the MAILBOX present thread of a chain in native_mailbox_list and
+ * unlinks it. An unsent pending image is sent first with flush, otherwise
+ * dropped. Call with native_mailbox_mutex held: the present thread never
+ * takes it, and holding it through the join makes a second stop of the same
+ * chain (native_destroy against the exit hook) wait until the thread has
+ * ended, then return. */
 static void
-native_mailbox_stop(struct native_chain *chain)
+native_mailbox_stop_locked(struct native_chain *chain, bool flush)
 {
-   if (!chain->thread_started)
+   if (!list_is_linked(&chain->mailbox_link))
       return;
+   list_del(&chain->mailbox_link);
    mtx_lock(&chain->mutex);
+   chain->flush_on_stop = flush;
    chain->thread_stop = true;
    cnd_signal(&chain->cond);
    mtx_unlock(&chain->mutex);
    thrd_join(chain->thread, NULL);
+   mtx_lock(&chain->mutex);
    chain->thread_started = false;
+   mtx_unlock(&chain->mutex);
    if (chain->pending >= 0) {
       struct native_image *image = &chain->images[chain->pending];
       image->queued = false;
       chain->reserved &= ~(UINT64_C(1) << image->slot);
       chain->pending = -1;
    }
+}
+
+static void
+native_mailbox_stop(struct native_chain *chain, bool flush)
+{
+   simple_mtx_lock(&native_mailbox_mutex);
+   native_mailbox_stop_locked(chain, flush);
+   simple_mtx_unlock(&native_mailbox_mutex);
+}
+
+/* Called by the GPU exit hook (__nx_gpu_exit) before the device closes. No
+ * program code runs after that hook. Stops every MAILBOX present thread, and
+ * sends each unsent pending image so the layer keeps the program's last
+ * frame, as with FIFO. The swapchains stay alive. */
+void
+wsi_switch_native_exit(void)
+{
+   simple_mtx_lock(&native_mailbox_mutex);
+   while (!list_is_empty(&native_mailbox_list))
+      native_mailbox_stop_locked(
+         list_first_entry(&native_mailbox_list, struct native_chain, mailbox_link),
+         true);
+   simple_mtx_unlock(&native_mailbox_mutex);
 }
 
 static VkResult
@@ -513,7 +567,10 @@ native_present_untimed(struct wsi_swapchain *base, uint32_t index,
    }
    if (result != VK_SUCCESS) { chain->lost = true; return result; }
    mtx_lock(&chain->mutex);
-   if (chain->mailbox) {
+   /* After wsi_switch_native_exit stopped the present thread, a MAILBOX
+    * chain presents like FIFO, so a present can never wait on a thread that
+    * is gone. */
+   if (chain->mailbox && chain->thread_started) {
       if (chain->lost) {
          mtx_unlock(&chain->mutex);
          return VK_ERROR_SURFACE_LOST_KHR;
@@ -532,6 +589,8 @@ native_present_untimed(struct wsi_swapchain *base, uint32_t index,
    } else {
       result = native_submit(chain, index, producer);
       image->acquired = false;
+      if (result == VK_SUCCESS)
+         chain->last_submitted = (int32_t)index;
    }
    mtx_unlock(&chain->mutex);
    if (result != VK_SUCCESS) return result;
@@ -784,7 +843,7 @@ native_destroy(struct wsi_swapchain *base, const VkAllocationCallbacks *alloc)
 {
    struct native_chain *chain = (struct native_chain *)base;
    struct wsi_native_vi_window *window = chain->window;
-   native_mailbox_stop(chain);
+   native_mailbox_stop(chain, false);
    for (unsigned i = 0; i < NATIVE_IMAGE_COUNT; i++)
       chain->images[i].acquired = false;
    chain->reserved = 0;
@@ -839,7 +898,7 @@ native_hand_over(struct native_chain *old, struct wsi_native_vi_window *w)
    if (w->handover_count == WSI_NATIVE_HANDOVER_MAX)
       return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
    /* An unsent MAILBOX image is dropped. */
-   native_mailbox_stop(old);
+   native_mailbox_stop(old, false);
    for (unsigned i = 0; i < NATIVE_IMAGE_COUNT; i++) {
       VkFence fence = old->base.fences ? old->base.fences[i] : VK_NULL_HANDLE;
       if (fence && old->base.wsi->WaitForFences(old->base.device, 1, &fence,
@@ -949,12 +1008,20 @@ native_create_chain(VkIcdSurfaceBase *surface, VkDevice device, struct wsi_devic
       if (result != VK_SUCCESS) goto fail;
    }
    if (chain->mailbox) {
-      if (thrd_create(&chain->thread, native_present_thread, chain) !=
-          thrd_success) {
+      /* The thread starts and joins native_mailbox_list in one step, so
+       * wsi_switch_native_exit sees every running thread. */
+      simple_mtx_lock(&native_mailbox_mutex);
+      const bool started = thrd_create(&chain->thread, native_present_thread,
+                                       chain) == thrd_success;
+      if (started) {
+         chain->thread_started = true;
+         list_addtail(&chain->mailbox_link, &native_mailbox_list);
+      }
+      simple_mtx_unlock(&native_mailbox_mutex);
+      if (!started) {
          result = VK_ERROR_OUT_OF_HOST_MEMORY;
          goto fail;
       }
-      chain->thread_started = true;
    }
    *out = &chain->base;
    return VK_SUCCESS;

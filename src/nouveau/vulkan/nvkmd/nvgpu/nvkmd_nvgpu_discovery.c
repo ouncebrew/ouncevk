@@ -339,6 +339,10 @@ nvkmd_nvgpu_native_shutdown(void)
  * heap. */
 static uint32_t native_exit_status;
 
+/* The WSI's MAILBOX present threads (wsi_switch_native.c). Weak: a build
+ * without the native WSI has none. */
+void wsi_switch_native_exit(void) __attribute__((weak));
+
 /* PUBLIC: libounce-nx finds the hook by its name, also when this driver is a
  * shared library. */
 PUBLIC void __nx_gpu_exit(void);
@@ -347,6 +351,11 @@ __nx_gpu_exit(void)
 {
    if (!native_runtime_attempted && !native_device.attempted)
       return;
+   /* A MAILBOX present thread would outlive the program and present to the
+    * closed device. Stop it first, while the device can still take the last
+    * frame. */
+   if (wsi_switch_native_exit)
+      wsi_switch_native_exit();
    const uint32_t device = native_close_device(true);
    if (device)
       mesa_logw("Native GPU at exit: device retirement status 0x%x; "

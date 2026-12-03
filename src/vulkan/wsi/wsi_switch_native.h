@@ -48,4 +48,7 @@ struct wsi_native_vi_import {
    uint32_t memory_id, image_id;
    bool remote_use;
 };
+/* Stops every MAILBOX present thread (wsi_switch_native.c). The GPU exit
+ * hook calls it before the device closes. */
+void wsi_switch_native_exit(void);
 #endif
