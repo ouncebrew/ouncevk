@@ -14,6 +14,9 @@
  * and flushes its record before it moves the committed length past the
  * record. If the process stops during a put, the record stays as an
  * unpublished tail. A later put overwrites that tail.
+ * A put of a key that the store holds with the same size and checksum
+ * appends nothing. A get that cannot read a record back intact drops the
+ * key from the table, so that the next put of the key appends a good copy.
  * Opening builds an in-memory key table from a scan of the records.
  * A sidecar index file holds a snapshot of that table. The scan skips the
  * region that the index covers. The index only makes opening faster.
@@ -982,6 +985,24 @@ store_append(const struct record_header *record, const void *payload)
              record->crc);
 }
 
+/* Whether the store already holds the record's key with the same size and
+ * checksum. The caller holds file_lock, so no other put can append the key
+ * between this check and the append.
+ */
+static bool
+store_holds(const struct record_header *record)
+{
+   struct store_entry entry;
+
+   return table_lookup(record->key, &entry) && entry.size == record->size &&
+          entry.crc == record->crc;
+}
+
+/* vk_pipeline_cache_load() puts every object of the initial pipeline cache
+ * data, so an application that passes back what vkGetPipelineCacheData()
+ * gave it puts its whole cache again at every start. Those puts append
+ * nothing.
+ */
 static void
 store_put(const void *key, signed long key_size, const void *value,
           signed long value_size)
@@ -997,7 +1018,7 @@ store_put(const void *key, signed long key_size, const void *value,
    record.crc = util_hash_crc32(value, value_size);
 
    simple_mtx_lock(&file_lock);
-   if (store.file)
+   if (store.file && !store_holds(&record))
       store_append(&record, value);
    simple_mtx_unlock(&file_lock);
 }
@@ -1019,6 +1040,27 @@ store_read(const struct store_entry *entry, void *buffer, uint64_t capacity)
    return ok;
 }
 
+/* Drops a key whose record could not be read back intact from the table,
+ * unless a newer record replaced it meanwhile. A put of the key then appends
+ * a good record again instead of taking the damaged one for a copy of it.
+ */
+static void
+store_forget(const struct store_entry *damaged)
+{
+   simple_mtx_lock(&table_lock);
+   if (store.table) {
+      struct hash_entry *he =
+         _mesa_hash_table_search(store.table, damaged->key);
+      struct store_entry *entry = he ? he->data : NULL;
+
+      if (entry && entry->offset == damaged->offset) {
+         _mesa_hash_table_remove(store.table, he);
+         ralloc_free(entry);
+      }
+   }
+   simple_mtx_unlock(&table_lock);
+}
+
 static signed long
 store_get(const void *key, signed long key_size, void *value,
           signed long value_size)
@@ -1030,12 +1072,16 @@ store_get(const void *key, signed long key_size, void *value,
 
    /* A miss needs only the table. A hit reads its record under file_lock;
     * if the store changed in between, the checksum rejects what was read.
+    * A record larger than the caller's buffer is a miss, not damage.
     */
-   if (!table_lookup(key, &entry) || !store_read(&entry, value, value_size))
+   if (!table_lookup(key, &entry) || entry.size > (uint64_t)value_size)
       return 0;
 
-   if (util_hash_crc32(value, entry.size) != entry.crc)
+   if (!store_read(&entry, value, value_size) ||
+       util_hash_crc32(value, entry.size) != entry.crc) {
+      store_forget(&entry);
       return 0;
+   }
 
    return entry.size;
 }
