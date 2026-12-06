@@ -1962,9 +1962,10 @@ nvk_physical_device_create(struct nvk_instance *instance,
        * service: compute derivatives, barycentrics, explicit workgroup
        * memory layout, 64-bit float and 16-bit float vector atomics, FMA,
        * relaxed layouts and extended instructions, the old ballot and vote
-       * extensions, replicated composites, unsized uniform arrays and
-       * untyped pointers. Maximal reconvergence stays off: NAK fails 533 of
-       * 720 of its compute nesting cases. Quad control requires it.
+       * extensions, replicated composites, unsized uniform arrays,
+       * untyped pointers and cooperative matrices. Maximal reconvergence
+       * stays off: NAK fails 533 of 720 of its compute nesting cases. Quad
+       * control requires it.
        */
       NATIVE_EXTENSION(KHR_compute_shader_derivatives);
       NATIVE_EXTENSION(NV_compute_shader_derivatives);
@@ -1998,6 +1999,8 @@ nvk_physical_device_create(struct nvk_instance *instance,
       NATIVE_FEATURE(shaderUniformBufferUnsizedArray);
       NATIVE_EXTENSION(KHR_shader_untyped_pointers);
       NATIVE_FEATURE(shaderUntypedPointers);
+      NATIVE_EXTENSION(KHR_cooperative_matrix);
+      NATIVE_FEATURE(cooperativeMatrix);
       /* Command and state functionality: the rest of extended dynamic
        * state 3, maintenance 8 to 10, load and store op none, legacy
        * vertex attributes, nested command buffers, texel buffer alignment,
